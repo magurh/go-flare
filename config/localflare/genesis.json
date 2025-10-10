@@ -1,0 +1,31 @@
+{
+  "networkID": 1,
+  "allocations": [
+    {
+      "ethAddr":   "0x8db97C7cEcE249c2b98bDC0226Cc4C2A57BF52FC",
+      "avaxAddr":  "X-local1g65uqn6t77p656w64023nh8nd9updzmxyymev2",
+      "initialAmount": 300000000000000000,
+      "unlockSchedule": [
+        {
+          "amount": 300000000000000000,
+          "locktime": 1000000000000
+        }
+      ]
+    }
+  ],
+  "startTime": 1751360259,
+  "initialStakeDuration": 1000000,
+  "initialStakeDurationOffset": 0,
+  "initialStakedFunds": [
+    "X-local1g65uqn6t77p656w64023nh8nd9updzmxyymev2"
+  ],
+  "initialStakers": [
+    {
+      "nodeID":        "NodeID-7Xhw2mDxuDS44j42TCB6U5579esbSt3Lg",
+      "rewardAddress": "P-localflare1pz6dhzxvfmztknw35ukl8fav6gzjt9xwmkngua",
+      "delegationFee":  0
+    }
+  ],
+  "cChainGenesis": "{\"config\":{\"chainId\":1,\"homesteadBlock\":0,\"eip150Block\":0,\"eip155Block\":0,\"eip158Block\":0,\"byzantiumBlock\":0,\"constantinopleBlock\":0,\"petersburgBlock\":0,\"istanbulBlock\":0,\"muirGlacierBlock\":0},\"nonce\":\"0x0\",\"timestamp\":\"0x0\",\"extraData\":\"0x00\",\"gasLimit\":\"0x5f5e100\",\"difficulty\":\"0x0\",\"mixHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"coinbase\":\"0x0000000000000000000000000000000000000000\",\"alloc\":{},\"number\":\"0x0\",\"gasUsed\":\"0x0\",\"parentHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"}",
+  "message":       "localflare genesis"
+}

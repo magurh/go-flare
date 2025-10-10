@@ -111,6 +111,160 @@ var (
 	ErrOverdraft = errors.New("transaction would cause overdraft")
 )
 
+// ---------------------------------------------------
+// --- Telemetry (mempool churn since last rollup) ---
+// ---------------------------------------------------
+
+// Admission failures (tx never enters the pool)
+type RejectReason string
+const (
+    RejAlreadyKnown         RejectReason = "alreadyKnown"
+    RejInvalidSender        RejectReason = "invalidSender"
+    RejUnderpriced          RejectReason = "underpriced"
+    RejTxPoolOverflow       RejectReason = "txpoolOverflow"
+    RejReplaceUnderpriced   RejectReason = "replaceUnderpriced"
+    RejGasLimit             RejectReason = "exceedsBlockGasLimit"
+    RejNegativeValue        RejectReason = "negativeValue"
+    RejOversizedData        RejectReason = "oversizedData"
+    RejFutureReplacePending RejectReason = "futureReplacePending"
+    RejOverdraft            RejectReason = "overdraft"
+    RejUnknown              RejectReason = "unknown"
+)
+
+// Post-admission removals
+type DropReason string
+const (
+    DropUnderpriced        DropReason = "underpriced"          // e.g., baseFee moved; policy evicts
+    DropReplaceUnderpriced DropReason = "replaceUnderpriced"   // fails bump against existing
+    DropNonceTooLow        DropReason = "nonceTooLow"
+    DropNotExecutable      DropReason = "notExecutable"        // demote or drop if you truly drop it
+    DropCapacity           DropReason = "capacityEvict"        // pool size/price-based eviction
+    DropFeeCapTooLow       DropReason = "feeCapTooLow"         // maxFee < baseFee after change
+	DropTTLExpired         DropReason = "ttlExpired"
+    DropUnknown            DropReason = "unknown"
+)
+
+type poolTelemetry struct {
+    added    uint64
+    rejected map[RejectReason]uint64
+    dropped  map[DropReason]uint64
+	// Number of txs with no tip (only base fee)
+	zeroTip  uint64
+    tipRing [256]uint64
+    tipIdx  uint32
+}
+
+type PoolRollup struct {
+    Added    uint64
+    Rejected map[RejectReason]uint64
+    Dropped  map[DropReason]uint64
+    Pending  int
+    Queued   int
+    TipP50   uint64
+    TipP90   uint64
+	ZeroTip uint64
+}
+
+// Compute effective tip (priority fee) in wei.
+func effectiveTipWei(tx *types.Transaction, baseFee *big.Int) uint64 {
+	// If your Coreth version exposes tx.EffectiveGasTipValue(baseFee), prefer that.
+	if baseFee == nil {
+		if tip := tx.GasTipCap(); tip != nil {
+			return tip.Uint64()
+		}
+		return 0
+	}
+	maxFee := tx.GasFeeCap()
+	maxTip := tx.GasTipCap()
+	if maxFee == nil || maxTip == nil {
+		return 0
+	}
+	diff := new(big.Int).Sub(maxFee, baseFee)
+	if diff.Sign() < 0 {
+		return 0
+	}
+	if diff.Cmp(maxTip) < 0 {
+		return diff.Uint64()
+	}
+	return maxTip.Uint64()
+}
+
+func (p *TxPool) bumpAdded(tip uint64) {
+	p.telemetryMu.Lock()
+	p.telemetry.added++
+	if tip == 0 {
+        p.telemetry.zeroTip++
+    } else {
+		i := p.telemetry.tipIdx % uint32(len(p.telemetry.tipRing))
+		p.telemetry.tipRing[i] = tip
+		p.telemetry.tipIdx++
+	}
+	p.telemetryMu.Unlock()
+}
+
+func (p *TxPool) RollupAndReset() PoolRollup {
+    p.telemetryMu.Lock()
+    added   := p.telemetry.added
+    zeroTip := p.telemetry.zeroTip
+
+    rej := make(map[RejectReason]uint64, len(p.telemetry.rejected))
+    for k, v := range p.telemetry.rejected { rej[k] = v }
+    drops := make(map[DropReason]uint64, len(p.telemetry.dropped))
+    for k, v := range p.telemetry.dropped { drops[k] = v }
+
+    tips := make([]uint64, 0, len(p.telemetry.tipRing))
+    for _, t := range p.telemetry.tipRing {
+        if t != 0 {
+            tips = append(tips, t)
+        }
+    }
+    // reset
+    p.telemetry.added   = 0
+    p.telemetry.zeroTip = 0
+    for k := range p.telemetry.rejected { delete(p.telemetry.rejected, k) }
+    for k := range p.telemetry.dropped  { delete(p.telemetry.dropped,  k) }
+    p.telemetry.tipRing = [256]uint64{}
+    p.telemetry.tipIdx  = 0
+    p.telemetryMu.Unlock()
+
+    var p50, p90 uint64
+    if n := len(tips); n > 0 {
+        sort.Slice(tips, func(i, j int) bool { return tips[i] < tips[j] })
+        p50 = tips[(n*50)/100]
+        p90 = tips[(n*90)/100]
+    }
+
+    pending, queued := p.Stats()
+    return PoolRollup{
+        Added:    added,
+        Rejected: rej,
+        Dropped:  drops,
+        Pending:  pending,
+        Queued:   queued,
+        TipP50:   p50,
+        TipP90:   p90,
+        ZeroTip:  zeroTip,
+    }
+}
+
+
+func (p *TxPool) bumpReject(r RejectReason) {
+    p.telemetryMu.Lock()
+    p.telemetry.rejected[r]++
+    p.telemetryMu.Unlock()
+}
+
+func (p *TxPool) bumpDrop(r DropReason) {
+    p.telemetryMu.Lock()
+    p.telemetry.dropped[r]++
+    p.telemetryMu.Unlock()
+}
+
+
+// ---------------------------------------------------
+// ---------------------------------------------------
+// ---------------------------------------------------
+
 var (
 	evictionInterval      = time.Minute      // Time interval to check for evictable transactions
 	statsReportInterval   = 8 * time.Second  // Time interval to report transaction pool stats
@@ -307,7 +461,10 @@ type TxPool struct {
 	initDoneCh chan struct{}  // is closed once the pool is initialized (for tests)
 
 	changesSinceReorg int // A counter for how many drops we've performed in-between reorg.
+	telemetry   poolTelemetry
+	telemetryMu sync.Mutex
 }
+
 
 type txpoolResetRequest struct {
 	oldHead, newHead *types.Header
@@ -340,6 +497,11 @@ func NewTxPool(config Config, chainconfig *params.ChainConfig, chain blockChain)
 		gasPrice:            new(big.Int).SetUint64(config.PriceLimit),
 	}
 	pool.locals = newAccountSet(pool.signer)
+	pool.telemetry = poolTelemetry{
+		rejected: make(map[RejectReason]uint64),
+		dropped:  make(map[DropReason]uint64),
+	}
+
 	for _, addr := range config.Locals {
 		log.Info("Setting new local account", "address", addr)
 		pool.locals.add(addr)
@@ -433,6 +595,7 @@ func (pool *TxPool) loop() {
 				if time.Since(pool.beats[addr]) > pool.config.Lifetime {
 					list := pool.queue[addr].Flatten()
 					for _, tx := range list {
+						pool.bumpDrop(DropTTLExpired)
 						pool.removeTx(tx.Hash(), true)
 					}
 					queuedEvictionMeter.Mark(int64(len(list)))
@@ -508,6 +671,7 @@ func (pool *TxPool) SetGasPrice(price *big.Int) {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
 		drop := pool.all.RemotesBelowTip(price)
 		for _, tx := range drop {
+			pool.bumpDrop(DropUnderpriced)
 			pool.removeTx(tx.Hash(), false)
 		}
 		pool.priced.Removed(len(drop))
@@ -794,6 +958,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	from, _ := types.Sender(pool.signer, tx)
 	// Drop the transaction if the gas fee cap is below the pool's minimum fee
 	if pool.minimumFee != nil && tx.GasFeeCapIntCmp(pool.minimumFee) < 0 {
+		pool.bumpReject(RejUnderpriced)
 		return fmt.Errorf("%w: address %s have gas fee cap (%d) < pool minimum fee cap (%d)", ErrUnderpriced, from.Hex(), tx.GasFeeCap(), pool.minimumFee)
 	}
 
@@ -818,6 +983,7 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 	if pool.all.Get(hash) != nil {
 		log.Trace("Discarding already known transaction", "hash", hash)
 		knownTxMeter.Mark(1)
+		pool.bumpReject(RejAlreadyKnown)
 		return false, ErrAlreadyKnown
 	}
 	// Make the local flag. If it's from local source or it's from the network but
@@ -828,6 +994,9 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 	if err := pool.validateTx(tx, isLocal); err != nil {
 		log.Trace("Discarding invalid transaction", "hash", hash, "err", err)
 		invalidTxMeter.Mark(1)
+		if errors.Is(err, ErrOverdraft) {
+			pool.bumpReject(RejOverdraft)
+		}
 		return false, err
 	}
 
@@ -840,6 +1009,7 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		if !isLocal && pool.priced.Underpriced(tx) {
 			log.Trace("Discarding underpriced transaction", "hash", hash, "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
 			underpricedTxMeter.Mark(1)
+			pool.bumpReject(RejUnderpriced)
 			return false, ErrUnderpriced
 		}
 
@@ -849,6 +1019,7 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		// replacements to 25% of the slots
 		if pool.changesSinceReorg > int(pool.config.GlobalSlots/4) {
 			throttleTxMeter.Mark(1)
+			pool.bumpReject(RejTxPoolOverflow)
 			return false, ErrTxPoolOverflow
 		}
 
@@ -861,6 +1032,7 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		if !isLocal && !success {
 			log.Trace("Discarding overflown transaction", "hash", hash)
 			overflowedTxMeter.Mark(1)
+			pool.bumpReject(RejTxPoolOverflow)
 			return false, ErrTxPoolOverflow
 		}
 
@@ -880,12 +1052,14 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 					pool.priced.Put(dropTx, false)
 				}
 				log.Trace("Discarding future transaction replacing pending tx", "hash", hash)
+				pool.bumpReject(RejFutureReplacePending)
 				return false, ErrFutureReplacePending
 			}
 		}
 
 		// Kick out the underpriced remote transactions.
 		for _, tx := range drop {
+			pool.bumpDrop(DropCapacity)
 			log.Trace("Discarding freshly underpriced transaction", "hash", tx.Hash(), "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
 			underpricedTxMeter.Mark(1)
 			dropped := pool.removeTx(tx.Hash(), false)
@@ -899,10 +1073,12 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		inserted, old := list.Add(tx, pool.config.PriceBump)
 		if !inserted {
 			pendingDiscardMeter.Mark(1)
+			pool.bumpReject(RejReplaceUnderpriced)
 			return false, ErrReplaceUnderpriced
 		}
 		// New transaction is better, replace old one
 		if old != nil {
+			pool.bumpDrop(DropReplaceUnderpriced)
 			pool.all.Remove(old.Hash())
 			pool.priced.Removed(1)
 			pendingReplaceMeter.Mark(1)
@@ -911,6 +1087,10 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		pool.priced.Put(tx, isLocal)
 		pool.journalTx(from, tx)
 		pool.queueTxEvent(tx)
+
+		// sample fee pressure
+		baseFee := pool.priced.urgent.baseFee
+		pool.bumpAdded(effectiveTipWei(tx, baseFee))
 		log.Trace("Pooled new executable transaction", "hash", hash, "from", from, "to", tx.To())
 
 		// Successful promotion, bump the heartbeat
@@ -972,10 +1152,12 @@ func (pool *TxPool) enqueueTx(hash common.Hash, tx *types.Transaction, local boo
 	if !inserted {
 		// An older transaction was better, discard this
 		queuedDiscardMeter.Mark(1)
+		pool.bumpReject(RejReplaceUnderpriced)
 		return false, ErrReplaceUnderpriced
 	}
 	// Discard any previous transaction and mark this
 	if old != nil {
+		pool.bumpDrop(DropReplaceUnderpriced)
 		pool.all.Remove(old.Hash())
 		pool.priced.Removed(1)
 		queuedReplaceMeter.Mark(1)
@@ -991,6 +1173,9 @@ func (pool *TxPool) enqueueTx(hash common.Hash, tx *types.Transaction, local boo
 	if addAll {
 		pool.all.Add(tx, local)
 		pool.priced.Put(tx, local)
+		// sample on admission to queue
+		baseFee := pool.priced.urgent.baseFee
+		pool.bumpAdded(effectiveTipWei(tx, baseFee))
 	}
 	// If we never record the heartbeat, do it right now.
 	if _, exist := pool.beats[from]; !exist {
@@ -1025,6 +1210,7 @@ func (pool *TxPool) promoteTx(addr common.Address, hash common.Hash, tx *types.T
 	inserted, old := list.Add(tx, pool.config.PriceBump)
 	if !inserted {
 		// An older transaction was better, discard this
+		pool.bumpDrop(DropReplaceUnderpriced)
 		pool.all.Remove(hash)
 		pool.priced.Removed(1)
 		pendingDiscardMeter.Mark(1)
@@ -1032,6 +1218,7 @@ func (pool *TxPool) promoteTx(addr common.Address, hash common.Hash, tx *types.T
 	}
 	// Otherwise discard any previous transaction and mark this
 	if old != nil {
+		pool.bumpDrop(DropReplaceUnderpriced)
 		pool.all.Remove(old.Hash())
 		pool.priced.Removed(1)
 		pendingReplaceMeter.Mark(1)
@@ -1104,6 +1291,7 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 		if pool.all.Get(tx.Hash()) != nil {
 			errs[i] = ErrAlreadyKnown
 			knownTxMeter.Mark(1)
+			pool.bumpReject(RejAlreadyKnown)
 			continue
 		}
 		// Exclude transactions with basic errors, e.g invalid signatures and
@@ -1113,6 +1301,21 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 		if err := pool.validateTxBasics(tx, local); err != nil {
 			errs[i] = err
 			invalidTxMeter.Mark(1)
+			switch {
+			case errors.Is(err, ErrInvalidSender):
+				pool.bumpReject(RejInvalidSender)
+			case errors.Is(err, ErrNegativeValue):
+				pool.bumpReject(RejNegativeValue)
+			case errors.Is(err, ErrOversizedData):
+				pool.bumpReject(RejOversizedData)
+			case errors.Is(err, ErrGasLimit):
+				pool.bumpReject(RejGasLimit)
+			case errors.Is(err, ErrUnderpriced):
+				pool.bumpReject(RejUnderpriced)
+			default:
+				// includes intrinsic-gas failures or consensus errors not explicitly mapped
+				pool.bumpReject(RejUnknown)
+			}
 			continue
 		}
 		// Accumulate all unknown transactions for deeper processing
@@ -1562,6 +1765,7 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		// Drop all transactions that are deemed too old (low nonce)
 		forwards := list.Forward(pool.currentState.GetNonce(addr))
 		for _, tx := range forwards {
+			pool.bumpDrop(DropNonceTooLow)
 			hash := tx.Hash()
 			pool.all.Remove(hash)
 		}
@@ -1569,6 +1773,7 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		// Drop all transactions that are too costly (low balance or out of gas)
 		drops, _ := list.Filter(pool.currentState.GetBalance(addr), pool.currentMaxGas.Load())
 		for _, tx := range drops {
+			pool.bumpDrop(DropNotExecutable)
 			hash := tx.Hash()
 			pool.all.Remove(hash)
 		}
@@ -1591,6 +1796,7 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		if !pool.locals.contains(addr) {
 			caps = list.Cap(int(pool.config.AccountQueue))
 			for _, tx := range caps {
+				pool.bumpDrop(DropCapacity)
 				hash := tx.Hash()
 				pool.all.Remove(hash)
 				log.Trace("Removed cap-exceeding queued transaction", "hash", hash)
@@ -1652,6 +1858,7 @@ func (pool *TxPool) truncatePending() {
 
 					caps := list.Cap(list.Len() - 1)
 					for _, tx := range caps {
+						pool.bumpDrop(DropCapacity)
 						// Drop the transaction from the global pools too
 						hash := tx.Hash()
 						pool.all.Remove(hash)
@@ -1679,6 +1886,7 @@ func (pool *TxPool) truncatePending() {
 
 				caps := list.Cap(list.Len() - 1)
 				for _, tx := range caps {
+					pool.bumpDrop(DropCapacity)
 					// Drop the transaction from the global pools too
 					hash := tx.Hash()
 					pool.all.Remove(hash)
@@ -1728,6 +1936,7 @@ func (pool *TxPool) truncateQueue() {
 		// Drop all transactions if they are less than the overflow
 		if size := uint64(list.Len()); size <= drop {
 			for _, tx := range list.Flatten() {
+				pool.bumpDrop(DropCapacity)
 				pool.removeTx(tx.Hash(), true)
 			}
 			drop -= size
@@ -1737,6 +1946,7 @@ func (pool *TxPool) truncateQueue() {
 		// Otherwise drop only last few transactions
 		txs := list.Flatten()
 		for i := len(txs) - 1; i >= 0 && drop > 0; i-- {
+			pool.bumpDrop(DropCapacity)
 			pool.removeTx(txs[i].Hash(), true)
 			drop--
 			queuedRateLimitMeter.Mark(1)
@@ -1762,6 +1972,7 @@ func (pool *TxPool) demoteUnexecutables() {
 		// Drop all transactions that are deemed too old (low nonce)
 		olds := list.Forward(nonce)
 		for _, tx := range olds {
+			pool.bumpDrop(DropNonceTooLow)
 			hash := tx.Hash()
 			pool.all.Remove(hash)
 			log.Trace("Removed old pending transaction", "hash", hash)
@@ -1769,6 +1980,7 @@ func (pool *TxPool) demoteUnexecutables() {
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), pool.currentMaxGas.Load())
 		for _, tx := range drops {
+			pool.bumpDrop(DropNotExecutable)
 			hash := tx.Hash()
 			log.Trace("Removed unpayable pending transaction", "hash", hash)
 			pool.all.Remove(hash)

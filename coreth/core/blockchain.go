@@ -37,6 +37,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"sort"
 
 	"github.com/ava-labs/coreth/consensus"
 	"github.com/ava-labs/coreth/core/rawdb"
@@ -140,6 +141,8 @@ const (
 	trieCleanCacheStatsNamespace = "trie/memcache/clean/fastcache"
 )
 
+
+
 // CacheConfig contains the configuration values for the trie database
 // that's resident in a blockchain.
 type CacheConfig struct {
@@ -177,6 +180,114 @@ var DefaultCacheConfig = &CacheConfig{
 	AcceptorQueueLimit:        64, // Provides 2 minutes of buffer (2s block target) for a commit delay
 	SnapshotLimit:             256,
 	AcceptedCacheSize:         32,
+}
+
+// --- Runtime/GC sampler (per-finalized-block) ---
+
+type gcSample struct {
+	numGC        uint32
+	pauseTotalNs uint64
+	totalAlloc   uint64
+	numCgo       int64
+	inited       uint32
+}
+
+type RuntimeSampler struct {
+	prev gcSample
+}
+
+func NewRuntimeSampler() *RuntimeSampler { return &RuntimeSampler{} }
+
+func (rs *RuntimeSampler) lastGCPause(ms *runtime.MemStats) time.Duration {
+	if ms.NumGC == 0 {
+		return 0
+	}
+	idx := (ms.NumGC - 1) % uint32(len(ms.PauseNs))
+	return time.Duration(ms.PauseNs[idx])
+}
+
+// AfterFinalizedBlock emits a single log with deltas since the previous finalized block.
+func (rs *RuntimeSampler) AfterFinalizedBlock(blockNum uint64, gasUsed uint64, txCount int, acceptorMs int64) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	gor := runtime.NumGoroutine()
+	cgo := runtime.NumCgoCall()
+
+	// First call seeds baseline
+	if atomic.LoadUint32(&rs.prev.inited) == 0 {
+		rs.prev = gcSample{
+			numGC:        ms.NumGC,
+			pauseTotalNs: ms.PauseTotalNs,
+			totalAlloc:   ms.TotalAlloc,
+			numCgo:       cgo,
+			inited:       1,
+		}
+		return
+	}
+
+	dPauseMs    := float64(ms.PauseTotalNs-rs.prev.pauseTotalNs) / 1e6
+	dGC         := int(ms.NumGC - rs.prev.numGC)
+	dAllocMB    := float64(int64(ms.TotalAlloc-rs.prev.totalAlloc)) / (1024.0 * 1024.0)
+	dCgo        := cgo - rs.prev.numCgo
+	lastPauseMs := float64(rs.lastGCPause(&ms)) / 1e6
+	gcCPUFrac   := int(ms.GCCPUFraction*100 + 0.5) // approx % over last GC cycle(s)
+
+	// Optional normalization
+	var allocPerTxMB, allocPerGasB float64
+	if txCount > 0 {
+		allocPerTxMB = dAllocMB / float64(txCount)
+	}
+	if gasUsed > 0 {
+		allocPerGasB = (dAllocMB * 1024 * 1024) / float64(gasUsed)
+	}
+
+	log.Info("Runtime/GC:",
+		"block", blockNum,
+		"heapAllocMB", ms.HeapAlloc/1024/1024,
+		"heapInuseMB", ms.HeapInuse/1024/1024,
+		"stackInuseMB", ms.StackInuse/1024/1024,
+		"goroutines", gor,
+		"gcPauseMsSinceLast", dPauseMs,
+		"gcCyclesSinceLast", dGC,
+		"lastGCPauseMs", lastPauseMs,
+		"gccpuFracPct", gcCPUFrac,
+		"allocDeltaMB", dAllocMB,
+		"allocPerTxMB", allocPerTxMB,
+		"allocPerGasB", allocPerGasB,
+		"cgoCallsDelta", dCgo,
+		"acceptorMs", acceptorMs,
+	)
+
+	// advance baseline
+	rs.prev = gcSample{
+		numGC:        ms.NumGC,
+		pauseTotalNs: ms.PauseTotalNs,
+		totalAlloc:   ms.TotalAlloc,
+		numCgo:       cgo,
+		inited:       1,
+	}
+}
+
+
+// Mempool logging
+type MempoolRollupStats struct {
+	Pending uint64
+	Queued  uint64
+	Added   uint64
+
+	// reason -> count; strings keep us decoupled from any specific enums
+	Rejected map[string]uint64
+	Dropped  map[string]uint64
+
+	TipP50 uint64
+	TipP90 uint64
+
+	ZeroTip uint64
+}
+
+type MempoolRollupProvider interface {
+	// RollupAndReset returns stats since the last call and resets its counters.
+	RollupAndReset() MempoolRollupStats
 }
 
 // BlockChain represents the canonical chain given a database with a genesis
@@ -278,6 +389,16 @@ type BlockChain struct {
 
 	// [acceptedLogsCache] stores recently accepted logs to improve the performance of eth_getLogs.
 	acceptedLogsCache FIFOCache[common.Hash, [][]*types.Log]
+
+	// For telemetry
+	runtimeSampler *RuntimeSampler
+
+	// decoupled mempool stats provider
+    mempoolRollup MempoolRollupProvider
+}
+
+func (bc *BlockChain) SetMempoolRollupProvider(p MempoolRollupProvider) {
+	bc.mempoolRollup = p
 }
 
 // NewBlockChain returns a fully initialised block chain using information
@@ -408,6 +529,11 @@ func NewBlockChain(
 		bc.wg.Add(1)
 		go bc.dispatchTxUnindexer()
 	}
+
+	// Initialize runtime Sampler
+	bc.runtimeSampler = NewRuntimeSampler()
+
+
 	return bc, nil
 }
 
@@ -602,10 +728,67 @@ func (bc *BlockChain) startAcceptor() {
 			bc.txAcceptedFeed.Send(NewTxsEvent{next.Transactions()})
 		}
 
+		// >>> FINALIZED (ACCEPTED) TELEMETRY <<<
+		// Mempool rollup (since previous accepted block)
+		if bc.mempoolRollup != nil {
+			roll := bc.mempoolRollup.RollupAndReset()
+
+			var rejTotal, dropTotal uint64
+			for _, v := range roll.Rejected { rejTotal += v }
+			for _, v := range roll.Dropped  { dropTotal += v }
+
+			log.Info("Mempool rollup:",
+				"blockNumber", next.NumberU64(),
+				"pending", roll.Pending,
+				"queued", roll.Queued,
+				"addedSincePrev", roll.Added,
+				"rejectedTotal", rejTotal,
+				"droppedTotal", dropTotal,
+				"zeroTip", roll.ZeroTip,
+				"tipP50", roll.TipP50,
+				"tipP90", roll.TipP90,
+			)
+			// Deterministic per-reason breakdowns
+			if rejTotal > 0 {
+				rejKeys := make([]string, 0, len(roll.Rejected))
+				for k := range roll.Rejected { rejKeys = append(rejKeys, k) }
+				sort.Strings(rejKeys)
+
+				fields := []interface{}{"blockNumber", next.NumberU64()}
+				for _, k := range rejKeys {
+					if c := roll.Rejected[k]; c > 0 {
+						fields = append(fields, "rej_"+k, c)
+					}
+				}
+				log.Info("Mempool rejected breakdown:", fields...)
+			}
+			if dropTotal > 0 {
+				dropKeys := make([]string, 0, len(roll.Dropped))
+				for k := range roll.Dropped { dropKeys = append(dropKeys, k) }
+				sort.Strings(dropKeys)
+
+				fields := []interface{}{"blockNumber", next.NumberU64()}
+				for _, k := range dropKeys {
+					if c := roll.Dropped[k]; c > 0 {
+						fields = append(fields, "drop_"+k, c)
+					}
+				}
+				log.Info("Mempool dropped breakdown:", fields...)
+			}
+		}
 		bc.acceptorWg.Done()
 
-		acceptorWorkTimer.Inc(time.Since(start).Milliseconds())
+		elapsedMs := time.Since(start).Milliseconds()
+		acceptorWorkTimer.Inc(elapsedMs)
 		acceptorWorkCount.Inc(1)
+
+		// Per-accepted-block runtime deltas
+		bc.runtimeSampler.AfterFinalizedBlock(
+			next.NumberU64(),
+			next.GasUsed(),
+			len(next.Transactions()),
+			elapsedMs,
+		)
 		// Note: in contrast to most accepted metrics, we increment the accepted log metrics in the acceptor queue because
 		// the logs are already processed in the acceptor queue.
 		acceptedLogsCounter.Inc(int64(len(logs)))
@@ -1251,11 +1434,17 @@ func (bc *BlockChain) InsertBlockManual(block *types.Block, writes bool) error {
 
 func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	start := time.Now()
+
+	//  recovers the senders from a batch of transactions and caches them
+	// back into the same data structures
 	bc.senderCacher.Recover(types.MakeSigner(bc.chainConfig, block.Number(), block.Time()), block.Transactions())
 
 	substart := time.Now()
+
+	// verify header
 	err := bc.engine.VerifyHeader(bc, block.Header())
 	if err == nil {
+		// if no errors, validate txs
 		err = bc.validator.ValidateBody(block)
 	}
 
@@ -1384,6 +1573,20 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		"uncles", len(block.Uncles()), "txs", len(block.Transactions()), "gas", block.GasUsed(),
 		"elapsed", common.PrettyDuration(time.Since(start)),
 		"root", block.Root(), "baseFeePerGas", block.BaseFee(), "blockGasCost", block.BlockGasCost(),
+	)
+	// ---------- TELEMETRY ----------
+	log.Info("Verified and Executed block",
+		"blockNumber", block.NumberU64(),
+		"timestamp", block.Timestamp(),
+		"elapsedTime", common.PrettyDuration(time.Since(start)),
+		"EVMprocessTime", common.PrettyDuration(ptime - trieRead),
+		"valTime", common.PrettyDuration(vtime - (triehash + trieUpdate)),
+		"trieTime", common.PrettyDuration(triehash + trieUpdate + trieRead),
+		"gasUsed", block.GasUsed(),
+		"gasLimit", block.GasLimit(),
+		"txs", len(block.Transactions()),
+		"baseFeePerGas", block.BaseFee(),
+		"blockGasCost", block.BlockGasCost(),
 	)
 
 	processedBlockGasUsedCounter.Inc(int64(block.GasUsed()))

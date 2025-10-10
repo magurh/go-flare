@@ -227,6 +227,9 @@ func New(
 	config.TxPool.Journal = ""
 	eth.txPool = txpool.NewTxPool(config.TxPool, eth.blockchain.Config(), eth.blockchain)
 
+	// TELEMETRY: Wire the mempool rollup provider into the blockchain
+	eth.blockchain.SetMempoolRollupProvider(txpool.NewRollupProvider(eth.txPool))
+
 	eth.miner = miner.New(eth, &config.Miner, eth.blockchain.Config(), eth.EventMux(), eth.engine, clock)
 
 	allowUnprotectedTxHashes := make(map[common.Hash]struct{})
