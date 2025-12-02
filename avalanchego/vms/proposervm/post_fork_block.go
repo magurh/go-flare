@@ -5,10 +5,14 @@ package proposervm
 
 import (
 	"context"
+	"time"
 
 	"github.com/ava-labs/avalanchego/ids"
 	"github.com/ava-labs/avalanchego/snow/consensus/snowman"
 	"github.com/ava-labs/avalanchego/vms/proposervm/block"
+	"github.com/ava-labs/avalanchego/vms/proposervm/proposer"
+
+	"go.uber.org/zap"
 )
 
 var _ PostForkBlock = (*postForkBlock)(nil)
@@ -23,6 +27,15 @@ type postForkBlock struct {
 	slot *uint64
 }
 
+// helper function
+func NodeIDsToStrings(ns []ids.NodeID) []string {
+	out := make([]string, len(ns))
+	for i, n := range ns {
+		out[i] = n.String()
+	}
+	return out
+}
+
 // Accept:
 // 1) Sets this blocks status to Accepted.
 // 2) Persists this block in storage
@@ -34,8 +47,62 @@ func (b *postForkBlock) Accept(ctx context.Context) error {
 	if err := b.acceptInnerBlk(ctx); err != nil {
 		return err
 	}
+
+	    // ---------- NEW TELEMETRY ----------
+
+    // Parent is needed to compute slot
+    parent, err := b.vm.getBlock(ctx, b.ParentID())
+    if err != nil {
+        // shouldn’t happen, but don’t crash Accept() if it does
+        b.vm.ctx.Log.Warn("telemetry: failed to fetch parent",
+            zap.Stringer("blkID", b.ID()), zap.Error(err))
+        return nil
+    }
+
+    slot := proposer.TimeToSlot(parent.Timestamp(), b.Timestamp())
+    firstSlot := slot == 0
+
+    // Previous proposers (slot 0 … slot‑1)
+    prevIDs := []ids.NodeID{}
+    for s := uint64(0); s < slot; s++ {
+        exp, err := b.vm.Windower.ExpectedProposer(ctx, b.Height(), b.PChainHeight(), s)
+        if err == nil {            // ignore ErrAnyoneCanPropose, etc.
+            prevIDs = append(prevIDs, exp)
+        }
+    }
+    prevStrs := make([]string, len(prevIDs))
+    for i, n := range prevIDs {
+        prevStrs[i] = n.String()
+    }
+
+	var current ids.NodeID
+	if exp, err := b.vm.Windower.ExpectedProposer(ctx, b.Height(), b.PChainHeight(), slot); err == nil {
+		current = exp
+	} else {
+		current = b.Proposer()
+	}
+
+    b.vm.ctx.Log.Info("Block accepted",
+        zap.Stringer("blkID", b.ID()),
+        zap.Uint64("height", b.Height()),
+		zap.Time("timestamp", b.Timestamp()),
+		zap.Time("parent timestamp", parent.Timestamp()),
+        zap.Uint64("pChainHeight", b.PChainHeight()),
+        zap.Stringer("proposerID", b.Proposer()),
+        zap.Uint64("slot", slot),
+        zap.Bool("firstSlot", firstSlot),
+		zap.Stringer("currentSlotProposer", current),
+        zap.Strings("prevProposers", prevStrs),
+		zap.Stringer("Current time", time.Now()),
+    )
+    // ---------- END TELEMETRY ----------
+
+	// v1.12 update: slot nil
 	if b.slot != nil {
 		b.vm.acceptedBlocksSlotHistogram.Observe(float64(*b.slot))
+		b.vm.ctx.Log.Info("Block accepted",
+        	zap.Stringer("Nil slot: blkID", b.ID())
+    	)
 	}
 	return nil
 }

@@ -38,6 +38,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"sort"
 
 	"github.com/ava-labs/coreth/consensus"
 	"github.com/ava-labs/coreth/consensus/misc/eip4844"
@@ -173,6 +174,93 @@ type CacheConfig struct {
 	SnapshotNoBuild bool // Whether the background generation is allowed
 	SnapshotWait    bool // Wait for snapshot construction on startup. TODO(karalabe): This is a dirty hack for testing, nuke it
 }
+
+// --- Runtime/GC sampler (per-finalized-block) ---
+
+type gcSample struct {
+	numGC        uint32
+	pauseTotalNs uint64
+	totalAlloc   uint64
+	numCgo       int64
+	inited       uint32
+}
+
+type RuntimeSampler struct {
+	prev gcSample
+}
+
+func NewRuntimeSampler() *RuntimeSampler { return &RuntimeSampler{} }
+
+func (rs *RuntimeSampler) lastGCPause(ms *runtime.MemStats) time.Duration {
+	if ms.NumGC == 0 {
+		return 0
+	}
+	idx := (ms.NumGC - 1) % uint32(len(ms.PauseNs))
+	return time.Duration(ms.PauseNs[idx])
+}
+
+// AfterFinalizedBlock emits a single log with deltas since the previous finalized block.
+func (rs *RuntimeSampler) AfterFinalizedBlock(blockNum uint64, gasUsed uint64, txCount int, acceptorMs int64) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	gor := runtime.NumGoroutine()
+	cgo := runtime.NumCgoCall()
+
+	// First call seeds baseline
+	if atomic.LoadUint32(&rs.prev.inited) == 0 {
+		rs.prev = gcSample{
+			numGC:        ms.NumGC,
+			pauseTotalNs: ms.PauseTotalNs,
+			totalAlloc:   ms.TotalAlloc,
+			numCgo:       cgo,
+			inited:       1,
+		}
+		return
+	}
+
+	dPauseMs    := float64(ms.PauseTotalNs-rs.prev.pauseTotalNs) / 1e6
+	dGC         := int(ms.NumGC - rs.prev.numGC)
+	dAllocMB    := float64(int64(ms.TotalAlloc-rs.prev.totalAlloc)) / (1024.0 * 1024.0)
+	dCgo        := cgo - rs.prev.numCgo
+	lastPauseMs := float64(rs.lastGCPause(&ms)) / 1e6
+	gcCPUFrac   := int(ms.GCCPUFraction*100 + 0.5) // approx % over last GC cycle(s)
+
+	// Optional normalization
+	var allocPerTxMB, allocPerGasB float64
+	if txCount > 0 {
+		allocPerTxMB = dAllocMB / float64(txCount)
+	}
+	if gasUsed > 0 {
+		allocPerGasB = (dAllocMB * 1024 * 1024) / float64(gasUsed)
+	}
+
+	log.Info("Runtime/GC:",
+		"block", blockNum,
+		"heapAllocMB", ms.HeapAlloc/1024/1024,
+		"heapInuseMB", ms.HeapInuse/1024/1024,
+		"stackInuseMB", ms.StackInuse/1024/1024,
+		"goroutines", gor,
+		"gcPauseMsSinceLast", dPauseMs,
+		"gcCyclesSinceLast", dGC,
+		"lastGCPauseMs", lastPauseMs,
+		"gccpuFracPct", gcCPUFrac,
+		"allocDeltaMB", dAllocMB,
+		"allocPerTxMB", allocPerTxMB,
+		"allocPerGasB", allocPerGasB,
+		"cgoCallsDelta", dCgo,
+		"acceptorMs", acceptorMs,
+	)
+
+	// advance baseline
+	rs.prev = gcSample{
+		numGC:        ms.NumGC,
+		pauseTotalNs: ms.PauseTotalNs,
+		totalAlloc:   ms.TotalAlloc,
+		numCgo:       cgo,
+		inited:       1,
+	}
+}
+
 
 // triedbConfig derives the configures for trie database.
 func (c *CacheConfig) triedbConfig() *triedb.Config {
@@ -327,6 +415,9 @@ type BlockChain struct {
 
 	// [txIndexTailLock] is used to synchronize the updating of the tx index tail.
 	txIndexTailLock sync.Mutex
+
+	// For telemetry
+	runtimeSampler *RuntimeSampler
 }
 
 // NewBlockChain returns a fully initialised block chain using information
@@ -447,6 +538,10 @@ func NewBlockChain(
 	if bc.cacheConfig.TransactionHistory != 0 {
 		bc.txIndexer = newTxIndexer(bc.cacheConfig.TransactionHistory, bc)
 	}
+
+	// Initialize runtime Sampler
+	bc.runtimeSampler = NewRuntimeSampler()
+
 	return bc, nil
 }
 
@@ -583,8 +678,17 @@ func (bc *BlockChain) startAcceptor() {
 
 		bc.acceptorWg.Done()
 
-		acceptorWorkTimer.Inc(time.Since(start).Milliseconds())
+		elapsedMs := time.Since(start).Milliseconds()
+		acceptorWorkTimer.Inc(elapsedMs)
 		acceptorWorkCount.Inc(1)
+
+		// Per-accepted-block runtime deltas
+		bc.runtimeSampler.AfterFinalizedBlock(
+			next.NumberU64(),
+			next.GasUsed(),
+			len(next.Transactions()),
+			elapsedMs,
+		)
 		// Note: in contrast to most accepted metrics, we increment the accepted log metrics in the acceptor queue because
 		// the logs are already processed in the acceptor queue.
 		acceptedLogsCounter.Inc(int64(len(logs)))
@@ -1384,6 +1488,21 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		"uncles", len(block.Uncles()), "txs", len(block.Transactions()), "gas", block.GasUsed(),
 		"elapsed", common.PrettyDuration(time.Since(start)),
 		"root", block.Root(), "baseFeePerGas", block.BaseFee(), "blockGasCost", block.BlockGasCost(),
+	)
+
+	// ---------- TELEMETRY ----------
+	log.Info("Verified and Executed block",
+		"blockNumber", block.NumberU64(),
+		"timestamp", block.Timestamp(),
+		"elapsedTime", common.PrettyDuration(time.Since(start)),
+		"EVMprocessTime", common.PrettyDuration(ptime - trieRead),
+		"valTime", common.PrettyDuration(vtime - (triehash + trieUpdate)),
+		"trieTime", common.PrettyDuration(triehash + trieUpdate + trieRead),
+		"gasUsed", block.GasUsed(),
+		"gasLimit", block.GasLimit(),
+		"txs", len(block.Transactions()),
+		"baseFeePerGas", block.BaseFee(),
+		"blockGasCost", block.BlockGasCost(),
 	)
 
 	processedBlockGasUsedCounter.Inc(int64(block.GasUsed()))

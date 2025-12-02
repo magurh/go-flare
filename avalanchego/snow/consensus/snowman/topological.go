@@ -173,10 +173,13 @@ func (ts *Topological) Add(blk Block) error {
 		ts.preferredHeights[height] = blkID
 	}
 
-	ts.ctx.Log.Verbo("added block",
+	// ---------- TELEMETRY ----------
+	ts.ctx.Log.Info("Added block to Topological tree",
 		zap.Stringer("blkID", blkID),
 		zap.Uint64("height", height),
 		zap.Stringer("parentID", parentID),
+		zap.Uint64("pollNumber", ts.pollNumber),
+		zap.Stringer("Current time", time.Now()),
 	)
 	return nil
 }
@@ -565,6 +568,12 @@ func (ts *Topological) vote(ctx context.Context, voteStack []votes) (ids.ID, err
 		ts.metrics.SuccessfulPoll()
 	} else {
 		ts.metrics.FailedPoll()
+		// ---------- TELEMETRY ----------
+		ts.ctx.Log.Info("Failed Poll",
+			zap.Stringer("lastAcceptedID", ts.lastAcceptedID),
+			zap.Uint64("pollNumber", ts.pollNumber),
+			zap.Stringer("Current time", time.Now()),
+		)
 	}
 	return newPreferred, nil
 }
@@ -591,10 +600,15 @@ func (ts *Topological) acceptPreferredChild(ctx context.Context, n *snowmanBlock
 
 	height := child.Height()
 	timestamp := child.Timestamp()
-	ts.ctx.Log.Trace("accepting block",
+	// ---------- TELEMETRY ----------
+	// change Trace to Info
+	ts.ctx.Log.Info("Block passed consensus",
 		zap.Stringer("blkID", pref),
 		zap.Uint64("height", height),
 		zap.Time("timestamp", timestamp),
+		zap.Time("block timestamp", timestamp),
+		zap.Uint64("pollNumber", ts.pollNumber),
+		zap.Stringer("Current time", time.Now()),
 	)
 	if err := child.Accept(ctx); err != nil {
 		return err
@@ -626,11 +640,14 @@ func (ts *Topological) acceptPreferredChild(ctx context.Context, n *snowmanBlock
 			continue
 		}
 
-		ts.ctx.Log.Trace("rejecting block",
+		// ---------- TELEMETRY ----------
+		// changed Trace to Info
+		ts.ctx.Log.Info("rejecting block",
 			zap.String("reason", "conflict with accepted block"),
 			zap.Stringer("blkID", childID),
 			zap.Uint64("height", child.Height()),
 			zap.Stringer("conflictID", pref),
+			zap.Stringer("Current time", time.Now()),
 		)
 		if err := child.Reject(ctx); err != nil {
 			return err
@@ -660,11 +677,14 @@ func (ts *Topological) rejectTransitively(ctx context.Context, rejected []ids.ID
 		delete(ts.blocks, rejectedID)
 
 		for childID, child := range rejectedNode.children {
-			ts.ctx.Log.Trace("rejecting block",
+			// ---------- TELEMETRY ----------
+			// change Trace to Info
+			ts.ctx.Log.Info("rejecting block",
 				zap.String("reason", "rejected ancestor"),
 				zap.Stringer("blkID", childID),
 				zap.Uint64("height", child.Height()),
 				zap.Stringer("parentID", rejectedID),
+				zap.Stringer("Current time", time.Now()),
 			)
 			if err := child.Reject(ctx); err != nil {
 				return err
