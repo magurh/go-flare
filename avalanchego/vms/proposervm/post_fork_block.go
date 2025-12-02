@@ -100,9 +100,7 @@ func (b *postForkBlock) Accept(ctx context.Context) error {
 	// v1.12 update: slot nil
 	if b.slot != nil {
 		b.vm.acceptedBlocksSlotHistogram.Observe(float64(*b.slot))
-		b.vm.ctx.Log.Info("Block accepted",
-        	zap.Stringer("Nil slot: blkID", b.ID())
-    	)
+		b.vm.ctx.Log.Info("Block accepted", zap.Stringer("Nil slot: blkID", b.ID()))
 	}
 	return nil
 }
